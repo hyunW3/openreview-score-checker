@@ -6,6 +6,16 @@ const INTERVAL_MINUTES = 15;
 const REVIEW_INVITATION = /Official_Review$/i;
 const PENDING_KEY = "chatgptPendingTabs";
 const PENDING_ALARM_PREFIX = "chatgpt-pending-";
+const DELIVERY_CHANNELS = {
+  browser: [], email: ["email"], telegram: ["telegram"], slack: ["slack"],
+  both: ["email", "telegram"], email_slack: ["email", "slack"],
+  telegram_slack: ["telegram", "slack"], all: ["email", "telegram", "slack"]
+};
+
+function deliveryChannels(channel) {
+  if (!Object.hasOwn(DELIVERY_CHANNELS, channel)) throw new Error("알림 방식을 선택하세요.");
+  return DELIVERY_CHANNELS[channel];
+}
 
 function unwrap(value) {
   if (value == null) return "";
@@ -39,9 +49,14 @@ async function getPaperReviews(paper) {
   url.searchParams.set("forum", paper.forum);
   url.searchParams.set("limit", "100");
   const data = await apiGet(url);
-  const notes = (data.notes || []).filter((note) =>
+  const allNotes = data.notes || [];
+  const notes = allNotes.filter((note) =>
     (note.invitations || [note.invitation || ""]).some((invitation) => REVIEW_INVITATION.test(invitation))
   );
+  const decisions = allNotes.filter((note) =>
+    (note.invitations || [note.invitation || ""]).some((invitation) => /(?:^|\/)Decision$/i.test(invitation))
+  ).map((note) => readField(note.content || {}, /^(decision|finaldecision|acceptancedecision|recommendation|finalrecommendation|outcome)$/)).filter(Boolean);
+  const decision = [...new Set(decisions)].join(" · ");
   const reviews = notes.map((note) => {
     const content = note.content || {};
     return {
@@ -61,12 +76,15 @@ async function getPaperReviews(paper) {
       const b = right.noteId || JSON.stringify(right);
       return a < b ? -1 : a > b ? 1 : 0;
     });
-  const signature = JSON.stringify(reviews);
+  const signature = JSON.stringify({ reviews, decision });
+  const reviewSignature = JSON.stringify(reviews);
   return {
     ...paper,
     scores: reviews.map((item) => item.score).filter(Boolean).join(" · "),
     confidences: reviews.map((item) => item.confidence).filter(Boolean).join(" · "),
+    decision,
     reviews,
+    reviewSignature,
     signature,
     checkedAt: Date.now()
   };
@@ -169,15 +187,20 @@ async function pollAll({ notify = true, baseline = false } = {}) {
       if (!(await isPaperMonitored(oldPaper.forum))) continue;
       const current = await getPaperReviews(oldPaper);
       if (!(await isPaperMonitored(oldPaper.forum))) continue;
-      const hasScore = Boolean(current.scores || current.confidences);
-      const changed = oldPaper.signature ? oldPaper.signature !== current.signature : hasScore;
+      const hasTrackedInfo = Boolean(current.scores || current.confidences || current.decision);
+      const changed = oldPaper.signature ? oldPaper.signature !== current.signature : hasTrackedInfo;
+      const reviewsChanged = oldPaper.reviewSignature
+        ? oldPaper.reviewSignature !== current.reviewSignature
+        : oldPaper.signature
+          ? oldPaper.signature !== current.reviewSignature
+          : current.reviews.length > 0;
       let paperError = "";
-      if (notify && changed && hasScore) {
+      if (notify && changed && hasTrackedInfo) {
         await chrome.notifications.create(`score-${oldPaper.forum}`, {
           type: "basic", iconUrl: "icon.png", title: "OpenReview 리뷰가 업데이트됐습니다",
-          message: `${oldPaper.title}\n점수: ${current.scores || "—"} · Confidence: ${current.confidences || "—"}`
+          message: `${oldPaper.title}\n결정: ${current.decision || "미공개"} · 점수: ${current.scores || "—"} · Confidence: ${current.confidences || "—"}`
         });
-        if (stored.aiConsent && stored.aiPrompt?.trim() && current.reviews.length) {
+        if (reviewsChanged && stored.aiConsent && stored.aiPrompt?.trim() && current.reviews.length) {
           try {
             await openChatGPTTab(buildPrompt(stored, current, current.reviews), current.title);
           } catch (error) {
@@ -188,8 +211,8 @@ async function pollAll({ notify = true, baseline = false } = {}) {
         }
       }
       const channel = notificationChannel(stored);
-      if (notify && channel !== "browser" && stored.emailAuto && current.reviews.some((review) => review.score)) {
-        const targets = channel === "both" ? ["email", "telegram"] : [channel];
+      if (notify && channel !== "browser" && stored.emailAuto && (current.reviews.some((review) => review.score) || current.decision)) {
+        const targets = deliveryChannels(channel);
         const notificationSignatures = { ...oldPaper.notificationSignatures };
         for (const target of targets) {
           if (!(await isPaperMonitored(oldPaper.forum))) break;
@@ -199,7 +222,7 @@ async function pollAll({ notify = true, baseline = false } = {}) {
             await emailBridgeRequest("/send-now", stored.emailBridgeToken.trim(), {
               recipient: stored.emailTo?.trim() || "",
               notificationChannel: target,
-              papers: [{ title: current.title, venue: current.venue, forum: current.forum, reviews: current.reviews }]
+              papers: [{ title: current.title, venue: current.venue, forum: current.forum, decision: current.decision, reviews: current.reviews }]
             });
             notificationSignatures[target] = current.signature;
             chrome.notifications.create(`delivery-${target}-${oldPaper.forum}`, {
@@ -263,7 +286,7 @@ async function sendCurrentReviewsToChatGPT() {
 async function sendCurrentReviewsToEmail() {
   const stored = await chrome.storage.local.get(["papers", "emailTo", "emailBridgeToken", "notificationChannel"]);
   const channel = notificationChannel(stored);
-  if (["email", "both"].includes(channel) && !stored.emailTo?.trim()) return { ok: false, error: "받는 이메일 주소를 설정하고 저장하세요." };
+  if (deliveryChannels(channel).includes("email") && !stored.emailTo?.trim()) return { ok: false, error: "받는 이메일 주소를 설정하고 저장하세요." };
   if (channel !== "browser" && !stored.emailBridgeToken?.trim()) return { ok: false, error: "로컬 알림 서비스 토큰을 설정하고 저장하세요." };
   const papers = stored.papers || [];
   if (!papers.length) return { ok: false, error: "감시 중인 논문이 없습니다." };
@@ -272,11 +295,12 @@ async function sendCurrentReviewsToEmail() {
   for (const paper of papers) {
     const current = await getPaperReviews(paper);
     if (!(await isPaperMonitored(paper.forum))) continue;
-    if (!current.reviews.some((review) => review.score)) continue;
+    if (!current.reviews.some((review) => review.score) && !current.decision) continue;
     emailPapers.push({
       title: current.title,
       venue: current.venue,
       forum: current.forum,
+      decision: current.decision,
       reviews: current.reviews
     });
   }
@@ -366,8 +390,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const emailBridgeToken = (message.emailBridgeToken || "").trim();
       const emailAuto = message.notificationChannel !== "browser" && Boolean(message.emailAuto);
       const notificationChannel = message.notificationChannel || "email";
-      if (!["browser", "email", "telegram", "both"].includes(notificationChannel)) throw new Error("알림 방식을 선택하세요.");
-      if (["email", "both"].includes(notificationChannel) && !emailTo) throw new Error("받는 이메일 주소를 입력하세요.");
+      deliveryChannels(notificationChannel);
+      if (deliveryChannels(notificationChannel).includes("email") && !emailTo) throw new Error("받는 이메일 주소를 입력하세요.");
       if (notificationChannel !== "browser" && emailBridgeToken.length < 32) throw new Error("서비스 토큰은 32자 이상이어야 합니다.");
       await chrome.storage.local.set({ emailTo, emailBridgeToken, emailAuto, notificationChannel });
       sendResponse({ ok: true, message: "알림 설정을 저장했습니다." });

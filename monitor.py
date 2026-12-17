@@ -1,4 +1,4 @@
-"""Send email or Telegram notifications about changed OpenReview reviews."""
+"""Send email, Telegram or Slack notifications about changed OpenReview reviews."""
 from __future__ import annotations
 
 import hashlib
@@ -29,6 +29,16 @@ MIN_POLL_INTERVAL_SECONDS = 60
 DEFAULT_EMAIL_BRIDGE_PORT = 8765
 MAX_EMAIL_REQUEST_BYTES = 4 * 1024 * 1024
 REVIEW_FIELDS = ("score", "confidence", "summary", "strengths", "weaknesses", "questions", "review")
+NOTIFICATION_CHANNELS = {
+    "browser": (),
+    "email": ("email",),
+    "telegram": ("telegram",),
+    "slack": ("slack",),
+    "both": ("email", "telegram"),
+    "email_slack": ("email", "slack"),
+    "telegram_slack": ("telegram", "slack"),
+    "all": ("email", "telegram", "slack"),
+}
 
 
 class OpenReviewAuthenticationError(RuntimeError):
@@ -53,8 +63,8 @@ def notification_settings() -> dict[str, Any]:
 
 
 def validate_channel(value: Any) -> str:
-    if not isinstance(value, str) or value not in ("browser", "email", "telegram", "both"):
-        raise ValueError("Notification channel must be browser, email, telegram, or both")
+    if not isinstance(value, str) or value not in NOTIFICATION_CHANNELS:
+        raise ValueError("Notification channel must be one of: " + ", ".join(NOTIFICATION_CHANNELS))
     return value
 
 
@@ -63,9 +73,7 @@ def notification_channel() -> str:
 
 
 def delivery_channels(channel: str) -> tuple[str, ...]:
-    if channel == "browser":
-        return ()
-    return ("email", "telegram") if channel == "both" else (channel,)
+    return NOTIFICATION_CHANNELS[validate_channel(channel)]
 
 
 def value_of(value: Any) -> str:
@@ -118,7 +126,7 @@ def configured_papers() -> list[dict[str, str]]:
     return papers
 
 
-def official_reviews(client: Any, forum: str) -> list[dict[str, str]]:
+def official_reviews(client: Any, forum: str) -> tuple[list[dict[str, str]], str]:
     response = client.session.get(
         f"{API_BASE}/notes",
         params={"forum": forum, "limit": 100},
@@ -129,8 +137,16 @@ def official_reviews(client: Any, forum: str) -> list[dict[str, str]]:
     response.raise_for_status()
     notes = response.json().get("notes", [])
     extracted: list[dict[str, str]] = []
+    decisions: list[str] = []
     for note in notes:
         invitations = note.get("invitations") or [note.get("invitation", "")]
+        if any(str(invitation).lower().endswith("decision") for invitation in invitations):
+            decision = field(note.get("content") or {}, {
+                "decision", "finaldecision", "acceptancedecision",
+                "recommendation", "finalrecommendation", "outcome",
+            })
+            if decision and decision not in decisions:
+                decisions.append(decision)
         if not any(str(invitation).endswith("Official_Review") for invitation in invitations):
             continue
         content = note.get("content") or {}
@@ -147,7 +163,7 @@ def official_reviews(client: Any, forum: str) -> list[dict[str, str]]:
             if note.get("id"):
                 review["noteId"] = note["id"]
             extracted.append({key: value for key, value in review.items() if value})
-    return sorted(extracted, key=lambda review: review.get("noteId") or json.dumps(review, sort_keys=True))
+    return sorted(extracted, key=lambda review: review.get("noteId") or json.dumps(review, sort_keys=True)), " · ".join(decisions)
 
 
 def email_recipient() -> str:
@@ -175,10 +191,12 @@ def review_text(paper: dict[str, Any], reviews: list[dict[str, str]]) -> str:
 
 
 def notification_text(papers: list[dict[str, Any]]) -> str:
-    summaries = ["Scores / Confidence"]
+    summaries = ["Decision / Scores / Confidence"]
     links = ["Full reviews on OpenReview"]
     for paper in papers:
         heading = f"{paper['title']}\nVenue: {paper['venue']}"
+        if paper.get("decision"):
+            heading += f"\nDecision: {paper['decision']}"
         summaries.append(heading)
         links.append(paper["title"])
         forum = paper.get("forum", "")
@@ -227,8 +245,8 @@ def send_email_batch(papers: list[dict[str, Any]], recipient: str) -> None:
     send_message(message)
 
 
-def telegram_chunks(text: str) -> list[str]:
-    # Count UTF-16 units conservatively, including emoji, below Telegram's limit.
+def message_chunks(text: str) -> list[str]:
+    # A conservative 4000-unit limit works for Telegram and Slack, including emoji.
     chunks: list[str] = []
     current: list[str] = []
     units = 0
@@ -248,7 +266,7 @@ def send_telegram_batch(papers: list[dict[str, Any]]) -> None:
     token = required_setting("TELEGRAM_BOT_TOKEN")
     chat_id = required_setting("TELEGRAM_CHAT_ID")
     text = "[OpenReview] Review update\n\n" + notification_text(papers)
-    for index, chunk in enumerate(telegram_chunks(text)):
+    for index, chunk in enumerate(message_chunks(text)):
         if index:
             time.sleep(1.1)
         request = Request(
@@ -269,6 +287,49 @@ def send_telegram_batch(papers: list[dict[str, Any]]) -> None:
             raise NotificationError("Telegram rejected the message; check bot token, chat ID and bot permissions")
 
 
+def send_slack_batch(papers: list[dict[str, Any]]) -> None:
+    token = required_setting("SLACK_BOT_TOKEN")
+    channel_id = required_setting("SLACK_CHANNEL_ID")
+    text = "[OpenReview] Review update\n\n" + notification_text(papers)
+    errors = {
+        "invalid_auth": "invalid bot token",
+        "not_authed": "bot token is required",
+        "token_revoked": "bot token was revoked",
+        "missing_scope": "bot needs the chat:write scope; reinstall the app after adding it",
+        "channel_not_found": "check SLACK_CHANNEL_ID and invite the bot to the channel",
+        "not_in_channel": "invite the bot to the destination channel",
+        "is_archived": "destination channel is archived",
+        "ratelimited": "rate limit reached; retry later",
+        "restricted_action": "workspace policy does not allow this action",
+    }
+    for index, chunk in enumerate(message_chunks(text)):
+        if index:
+            time.sleep(1.1)
+        request = Request(
+            "https://slack.com/api/chat.postMessage",
+            data=json.dumps({
+                "channel": channel_id, "text": chunk, "mrkdwn": False,
+                "unfurl_links": False, "unfurl_media": False,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json; charset=utf-8", "Authorization": f"Bearer {token}"},
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=30) as response:
+                result = json.load(response)
+        except HTTPError as error:
+            detail = "rate limit reached; retry later" if error.code == 429 else f"HTTP {error.code}"
+            raise NotificationError(f"Slack API error: {detail}") from None
+        except (URLError, TimeoutError, OSError):
+            raise NotificationError("Cannot connect to Slack API") from None
+        except (ValueError, UnicodeError):
+            raise NotificationError("Invalid response from Slack API") from None
+        if not isinstance(result, dict) or not result.get("ok"):
+            code = result.get("error") if isinstance(result, dict) else None
+            detail = errors.get(code, "message rejected; check bot token, channel ID and bot permissions") if isinstance(code, str) else "invalid response"
+            raise NotificationError(f"Slack API error: {detail}")
+
+
 def send_notification_batch(papers: list[dict[str, Any]], recipient: str, channel: str) -> None:
     failures = []
     sent = []
@@ -276,8 +337,10 @@ def send_notification_batch(papers: list[dict[str, Any]], recipient: str, channe
         try:
             if target == "email":
                 send_email_batch(papers, recipient)
-            else:
+            elif target == "telegram":
                 send_telegram_batch(papers)
+            elif target == "slack":
+                send_slack_batch(papers)
             sent.append(target)
         except Exception as error:
             detail = str(error) if isinstance(error, NotificationError) else type(error).__name__
@@ -304,12 +367,12 @@ def check_once(client: Any, papers: list[dict[str, str]], state: dict[str, str])
     for paper in papers:
         key = paper["forum"]
         try:
-            reviews = official_reviews(client, key)
+            reviews, decision = official_reviews(client, key)
             scores_available = any(item.get("score") for item in reviews)
-            if not scores_available:
+            if not scores_available and not decision:
                 continue
             fingerprint = hashlib.sha256(
-                json.dumps(reviews, sort_keys=True, ensure_ascii=False).encode("utf-8")
+                json.dumps({"reviews": reviews, "decision": decision}, sort_keys=True, ensure_ascii=False).encode("utf-8")
             ).hexdigest()
             channel = notification_channel()
             for target in delivery_channels(channel):
@@ -320,7 +383,7 @@ def check_once(client: Any, papers: list[dict[str, str]], state: dict[str, str])
                     continue
                 try:
                     recipient = email_recipient() if target == "email" else ""
-                    send_notification_batch([{**paper, "reviews": reviews}], recipient, target)
+                    send_notification_batch([{**paper, "reviews": reviews, "decision": decision}], recipient, target)
                     state[delivery_key] = fingerprint
                     save_state(state)
                     print(f"Sent review update via {target} for {paper['title']}.")
@@ -342,7 +405,7 @@ def is_extension_origin(origin: str) -> bool:
 
 def save_email_settings(email_to: str, email_auto: bool = False, channel: str = "email") -> None:
     channel = validate_channel(channel)
-    recipient = validate_email_recipient(email_to) if channel in ("email", "both") else ""
+    recipient = validate_email_recipient(email_to) if "email" in delivery_channels(channel) else ""
     EMAIL_SETTINGS_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = EMAIL_SETTINGS_PATH.with_suffix(".tmp")
     temporary.write_text(json.dumps({"emailTo": recipient, "emailAuto": bool(email_auto), "notificationChannel": channel}), encoding="utf-8")
@@ -355,7 +418,7 @@ def validate_email_request(payload: Any) -> tuple[str, list[dict[str, Any]], str
     if not isinstance(payload, dict):
         raise ValueError("Invalid email request")
     channel = validate_channel(payload.get("notificationChannel", "email"))
-    recipient = validate_email_recipient(payload.get("recipient", "")) if channel in ("email", "both") else ""
+    recipient = validate_email_recipient(payload.get("recipient", "")) if "email" in delivery_channels(channel) else ""
     papers = payload.get("papers")
     if not isinstance(papers, list) or not papers or len(papers) > 50:
         raise ValueError("Select at least one monitored paper")
@@ -370,11 +433,14 @@ def validate_email_request(payload: Any) -> tuple[str, list[dict[str, Any]], str
             raise ValueError("Invalid paper title")
         if not isinstance(venue, str) or not venue.strip() or len(venue) > 500:
             raise ValueError("Invalid venue")
+        decision = paper.get("decision", "")
+        if not isinstance(decision, str) or len(decision) > 500:
+            raise ValueError("Invalid decision")
         forum = paper.get("forum", "")
         if not isinstance(forum, str) or len(forum) > 500 or any(char.isspace() for char in forum):
             raise ValueError("Invalid paper forum ID")
-        if not isinstance(reviews, list) or not reviews or len(reviews) > 100:
-            raise ValueError("No official reviews with scores were found")
+        if not isinstance(reviews, list) or len(reviews) > 100:
+            raise ValueError("Invalid official reviews")
         safe_reviews = []
         for review in reviews:
             if not isinstance(review, dict):
@@ -393,9 +459,9 @@ def validate_email_request(payload: Any) -> tuple[str, list[dict[str, Any]], str
                 if note_id:
                     safe_review["noteId"] = note_id
                 safe_reviews.append(safe_review)
-        if not safe_reviews:
+        if not safe_reviews and not decision:
             raise ValueError("No review content was found")
-        prepared.append({"title": title.strip(), "venue": venue.strip(), "forum": forum, "reviews": safe_reviews})
+        prepared.append({"title": title.strip(), "venue": venue.strip(), "forum": forum, "decision": decision.strip(), "reviews": safe_reviews})
     return recipient, prepared, channel
 
 

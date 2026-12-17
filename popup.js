@@ -23,7 +23,7 @@ function render(state = {}) {
     : "";
   for (const paper of papers) {
     const row = document.createElement("tr");
-    row.append(cell(paper.venue), cell(paper.title), cell(paper.scores), cell(paper.confidences));
+    row.append(cell(paper.venue), cell(paper.title), cell(paper.decision || "미공개"), cell(paper.scores), cell(paper.confidences));
     const actions = document.createElement("td");
     const remove = document.createElement("button");
     remove.type = "button";
@@ -136,7 +136,7 @@ async function analyzeNow() {
 
 function updateNotificationFields() {
   const channel = $("notification-channel").value;
-  const needsEmail = ["email", "both"].includes(channel);
+  const needsEmail = ["email", "both", "email_slack", "all"].includes(channel);
   $("bridge-settings").hidden = channel === "browser";
   $("email-recipient-settings").hidden = !needsEmail;
   $("email-to").required = needsEmail;
@@ -147,7 +147,7 @@ async function saveEmailSettings() {
   const emailTo = $("email-to").value.trim();
   const emailBridgeToken = $("email-bridge-token").value.trim();
   const notificationChannel = $("notification-channel").value;
-  if (["email", "both"].includes(notificationChannel) && !emailTo) {
+  if (["email", "both", "email_slack", "all"].includes(notificationChannel) && !emailTo) {
     showStatus("받는 이메일 주소를 입력하세요.", true);
     return false;
   }

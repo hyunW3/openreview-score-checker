@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "OpenReview Score Check",
   "version": "1.2.0",
-  "description": "Monitors OpenReview reviews and can email them through a local mail service.",
+  "description": "Monitors OpenReview reviews with browser, email, Telegram, and Slack notifications.",
   "icons": {
     "128": "icon.png"
   },
